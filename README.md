@@ -1,5 +1,7 @@
 # SimpleNetwork
 
+[![Test](https://github.com/citibox/ios-lib-SimpleNetwork/actions/workflows/test.yml/badge.svg)](https://github.com/citibox/ios-lib-SimpleNetwork/actions/workflows/test.yml)
+
 Una librería Swift ligera para realizar peticiones HTTP de forma sencilla. Soporta tanto async/await como callbacks, con manejo de headers, parámetros y respuestas tipadas.
 
 ## Requisitos

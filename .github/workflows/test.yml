@@ -4,75 +4,164 @@ on:
   push:
     branches:
       - master
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request supersedes the run in progress. Runs on
+# master are never cancelled, so every commit there gets its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # Explicit, so every step gets `-eo pipefail`: the test steps pipe xcodebuild
+    # through `tee`, and without pipefail a failing xcodebuild would exit 0.
+    shell: bash
+
+env:
+  # The package has a single product, so its scheme (`SimpleNetwork`) is the one
+  # Xcode generates with the test target attached. The previous lane asked for a
+  # scheme called `Network`, which does not exist in this package.
+  SCHEME: SimpleNetwork
+  NSUnbufferedIO: "YES"
 
 jobs:
   test:
-    name: Test
-    runs-on: macos-12
+    name: Tests
+    # `macos-latest`, not a pinned image: the previous workflow asked for `macos-12`
+    # and, once GitHub retired that label, every run sat 24 h in the queue and was
+    # cancelled without ever looking like a failure. A moving label breaks loudly.
+    runs-on: macos-latest
+    timeout-minutes: 30
 
     steps:
-    - name: Checkout project
-      uses: actions/checkout@v3
-    - name: Install SSH private key
-      uses: webfactory/ssh-agent@v0.5.4
-      with:
-        ssh-private-key: ${{ secrets.TECH_MOBILE_PRIVATE_SSH_KEY }}
-    - name: Bundle Install
-      run:  bundle install
-      env:
-        BUNDLE_GITHUB__COM: x-access-token:${{ secrets.GITHUB_PERSONAL_ACCESS_TOKEN }}
-    - name: Test
-      run: bundle exec fastlane ios test
-    - name: Archive Failed Tests
-      if: failure()
-      uses: actions/upload-artifact@v3
-      with:
-        name: Failures
-        path: ./fastlane/test_output/report.html
-    - name: Upload Coverage
-      uses: actions/upload-artifact@v3
-      with:
-        name: Coverage
-        path: ./fastlane/CodeCoverage
-  coverage_badge:
-    name: Publish Code Coverage Badge
-    runs-on: ubuntu-latest
-    needs: test
-    if: success()
+      # The only dependency (OHHTTPStubs, tests only) is public and resolved over
+      # HTTPS, so the job needs no SSH key or token.
+      - name: Checkout project
+        uses: actions/checkout@v7
+
+      - name: Lint (SwiftLint)
+        # Non-blocking on purpose. `.swiftlint.yml` has been in the repository all
+        # along but nothing ran it, so Sources/ carries a backlog of findings. They
+        # show up as annotations; drop `continue-on-error` once the backlog is clear.
+        continue-on-error: true
+        run: |
+          command -v swiftlint >/dev/null 2>&1 || brew install swiftlint
+          swiftlint --reporter github-actions-logging
+
+      - name: Select simulator
+        run: .github/scripts/select-simulator.sh
+
+      # The package also declares macOS, but the tests run on the iOS simulator:
+      # iOS is where the library ships.
+      - name: Run tests
+        run: |
+          xcodebuild test \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -derivedDataPath DerivedData \
+            -resultBundlePath TestResults/tests.xcresult \
+            -enableCodeCoverage YES \
+            | tee xcodebuild.log
+
+      # Reported in the job summary only: this workflow publishes nothing and needs
+      # no secret.
+      - name: Compute coverage
+        run: |
+          xcrun xccov view --report --json TestResults/tests.xcresult > coverage.json
+
+          # Only this package's own sources (not OHHTTPStubs, not the tests). The same
+          # file is reported once per binary that contains it (the library and the
+          # test bundle), hence `unique_by`.
+          read -r covered total percentage < <(jq -r '
+            [ .targets[].files[]
+              | select(.path | test("/Sources/SimpleNetwork/")) ]
+            | unique_by(.path)
+            | (map(.coveredLines) | add // 0) as $covered
+            | (map(.executableLines) | add // 0) as $total
+            | if $total == 0 then "0 0 none"
+              else "\($covered) \($total) \(100 * $covered / $total | round)" end' coverage.json)
+
+          if [ "$percentage" = "none" ]; then
+            echo "::error::The coverage report lists no executable lines under Sources/"
+            exit 1
+          fi
+
+          echo "Line coverage: ${percentage}% (${covered}/${total} lines)"
+          echo "Line coverage: **${percentage}%** (${covered}/${total} lines)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Archive test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: |
+            TestResults
+            xcodebuild.log
+          if-no-files-found: ignore
+
+  thread-sanitizer:
+    name: Tests (Thread Sanitizer)
+    runs-on: macos-latest
+    timeout-minutes: 30
+
     steps:
-    - name: Checkout project
-      uses: actions/checkout@v3
-    - uses: ruby/setup-ruby@v1
-      with:
-        ruby-version: '2.6' # Not needed with a .ruby-version file
-        # warnign: using gems cache is making it to fail, probably because gem.lock is not sync or something similar.
-        #bundler-cache: true # runs 'bundle install' and caches installed gems automatically
-    - name: Download xcov report
-      uses: actions/download-artifact@v3
-      with:
-        name: Coverage
-    - name: Install Bundle
-      run: bundle install
-    - name: Code Coverage Badge
-      run: bundle exec fastlane ios coverage_badge
-    - name: 'Google Cloud Auth'
-      uses: 'google-github-actions/auth@v0'
-      with:
-        credentials_json: '${{ secrets.GC_DEV_CREDENTIALS }}'
-    - name: 'Google Cloud Upload Coverage File'
-      uses: 'google-github-actions/upload-cloud-storage@v0'
-      with:
-        path: './ios-network-coverage.svg'
-        destination: 'mobile-coverage'
-        headers: |-
-          cache-control: no-cache
-  purge_coverage_badge:
-    name: Purge Code Coverage Badge
-    runs-on: ubuntu-latest
-    needs: coverage_badge
-    if: success()
-    steps:
-    - name: Purge
-      run: |
-        curl -s https://github.com/citibox/ios-lib-network/blob/master/README.md > readme_temp
-        grep -Eo '<img src="[^"]+' readme_temp | grep camo | grep -Eo 'https[^"]+' | xargs -I {} curl -w "\n" -s -X PURGE {}
+      - name: Checkout project
+        uses: actions/checkout@v7
+
+      - name: Select simulator
+        run: .github/scripts/select-simulator.sh
+
+      - name: Run tests with Thread Sanitizer
+        run: |
+          xcodebuild test \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -derivedDataPath DerivedData \
+            -resultBundlePath TestResults/tests-tsan.xcresult \
+            -enableThreadSanitizer YES \
+            | tee xcodebuild.log
+
+      # A pass that silently ran without the sanitizer would be a false green, so
+      # the job proves it was active. Two independent checks.
+      - name: Verify Thread Sanitizer was active
+        run: |
+          # 1. The binary that ran. A sanitized test bundle links the TSan runtime; an
+          #    unsanitized one does not. Checked on the build product rather than on
+          #    the log because xcodebuild does not print the compiler flag.
+          binary=$(find DerivedData/Build/Products -type f -path '*/SimpleNetworkTests.xctest/SimpleNetworkTests' | head -n 1)
+          if [ -z "$binary" ]; then
+            echo "::error::Test bundle not found under DerivedData/Build/Products"
+            exit 1
+          fi
+
+          echo "Test binary: $binary"
+          linked=$(xcrun otool -L "$binary" | grep 'libclang_rt.tsan' || true)
+          if [ -z "$linked" ]; then
+            echo "::error::The test binary does not link the Thread Sanitizer runtime: the suite ran unsanitized"
+            xcrun otool -L "$binary"
+            exit 1
+          fi
+          echo "Thread Sanitizer runtime linked into the test binary:"
+          echo "$linked"
+
+          # 2. The report. A Swift access race aborts the test process, so xcodebuild
+          #    already fails on it; this also catches a report that only warns.
+          if grep -n 'WARNING: ThreadSanitizer' xcodebuild.log; then
+            echo "::error::Thread Sanitizer reported an issue (see the lines above and the xcodebuild log)"
+            exit 1
+          fi
+          echo "No Thread Sanitizer report in the log."
+
+      - name: Archive test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-thread-sanitizer
+          path: |
+            TestResults
+            xcodebuild.log
+          if-no-files-found: ignore
